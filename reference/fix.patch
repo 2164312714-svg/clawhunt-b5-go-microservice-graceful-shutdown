@@ -1,0 +1,154 @@
+diff --git a/workspace/deploy/k8s.yaml b/workspace/deploy/k8s.yaml
+index 3f23f02..59dcc87 100644
+--- a/workspace/deploy/k8s.yaml
++++ b/workspace/deploy/k8s.yaml
+@@ -1,6 +1,11 @@
+-# ordersvc deployment. NOTE: this manifest is part of the incident —
+-# readinessProbe points at the liveness endpoint and the grace period is
+-# shorter than a single slow request, so rolling updates cut traffic.
++# ordersvc deployment, fixed for rolling updates:
++# - readinessProbe hits /readyz (not the liveness endpoint), so a pod
++#   that is warming up or draining receives no new traffic;
++# - on SIGTERM the app flips readiness off and waits its drain delay
++#   (3s) for endpoint removal to propagate before closing the listener
++#   (no preStop hook: the scratch image has no shell to run one);
++# - terminationGracePeriodSeconds (30) covers drain delay (3s) +
++#   shutdown timeout (10s), so Kubernetes does not SIGKILL mid-drain.
+ apiVersion: apps/v1
+ kind: Deployment
+ metadata:
+@@ -20,7 +25,7 @@ spec:
+       labels:
+         app: ordersvc
+     spec:
+-      terminationGracePeriodSeconds: 5
++      terminationGracePeriodSeconds: 30
+       containers:
+         - name: ordersvc
+           image: ordersvc:latest
+@@ -42,9 +47,10 @@ spec:
+             periodSeconds: 10
+           readinessProbe:
+             httpGet:
+-              path: /healthz
++              path: /readyz
+               port: 8080
+-            periodSeconds: 10
++            periodSeconds: 2
++            failureThreshold: 1
+ ---
+ apiVersion: v1
+ kind: Service
+diff --git a/workspace/internal/app/app.go b/workspace/internal/app/app.go
+index ed5de1a..a5c9ae6 100644
+--- a/workspace/internal/app/app.go
++++ b/workspace/internal/app/app.go
+@@ -60,14 +60,23 @@ var seedItems = []Item{
+ 	{ID: 3, Name: "monitor", Stock: 4},
+ }
+ 
+-// Server is the HTTP service. ready backs /readyz: Kubernetes only routes
+-// traffic to pods whose readiness probe passes.
++// Server is the HTTP service. state backs /readyz: Kubernetes only
++// routes traffic to pods whose readiness probe passes. Transitions are
++// warming -> ready -> draining; the CAS in Run makes a warm-up that
++// finishes concurrently with SIGTERM unable to flip readiness back on
++// after draining has started.
+ type Server struct {
+ 	cfg   Config
+-	ready atomic.Bool
++	state atomic.Int32 // stateWarming, stateReady or stateDraining
+ 	srv   *http.Server
+ }
+ 
++const (
++	stateWarming int32 = iota
++	stateReady
++	stateDraining
++)
++
+ // New builds a Server with all routes registered.
+ func New(cfg Config) *Server {
+ 	s := &Server{cfg: cfg}
+@@ -88,16 +97,21 @@ func New(cfg Config) *Server {
+ // Handler exposes the mux for unit tests.
+ func (s *Server) Handler() http.Handler { return s.srv.Handler }
+ 
+-// Run starts the server and blocks until SIGTERM/SIGINT.
++// Run starts the server and blocks until SIGTERM/SIGINT, then drains:
+ //
+-// BUG (deployment incident): readiness is reported immediately, before
+-// dependencies have warmed up, and on SIGTERM the server is closed
+-// abruptly — in-flight requests are cut and the pod keeps looking ready
+-// to the load balancer until the process is gone. During a rolling
+-// update this drops live requests on every pod replacement.
++//  1. Readiness stays off until warm-up completes, so a fresh pod gets
++//     no traffic before its dependencies are usable.
++//  2. On SIGTERM readiness flips off first; the process then waits
++//     DrainDelayMS so Kubernetes endpoint removal and load-balancer
++//     propagation catch up while existing connections keep working.
++//  3. http.Server.Shutdown closes the listener (no new connections)
++//     and waits for in-flight requests to finish, bounded by
++//     ShutdownTimeoutMS. Only then does the process exit 0.
++//
++// The manifest must give the pod at least drain + shutdown timeout of
++// terminationGracePeriodSeconds, or Kubernetes SIGKILLs mid-drain.
+ func Run(cfg Config) error {
+ 	s := New(cfg)
+-	s.ready.Store(true)
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+ 	defer stop()
+@@ -106,6 +120,18 @@ func Run(cfg Config) error {
+ 	go func() { errCh <- s.srv.ListenAndServe() }()
+ 	log.Printf("listening on %s", s.srv.Addr)
+ 
++	// Warm up off the serving path; readiness flips on only afterwards.
++	// If termination arrives first, readiness never turns on.
++	go func() {
++		select {
++		case <-time.After(time.Duration(cfg.WarmupMS) * time.Millisecond):
++			if s.state.CompareAndSwap(stateWarming, stateReady) {
++				log.Printf("warm-up complete, ready")
++			}
++		case <-ctx.Done():
++		}
++	}()
++
+ 	select {
+ 	case err := <-errCh:
+ 		if errors.Is(err, http.ErrServerClosed) {
+@@ -113,10 +139,21 @@ func Run(cfg Config) error {
+ 		}
+ 		return err
+ 	case <-ctx.Done():
+-		log.Printf("termination signal received, closing server")
+-		_ = s.srv.Close()
+-		return nil
+ 	}
++
++	log.Printf("termination signal received, draining")
++	s.state.Store(stateDraining)
++	if cfg.DrainDelayMS > 0 {
++		time.Sleep(time.Duration(cfg.DrainDelayMS) * time.Millisecond)
++	}
++	shutdownCtx, cancel := context.WithTimeout(
++		context.Background(), time.Duration(cfg.ShutdownTimeoutMS)*time.Millisecond)
++	defer cancel()
++	if err := s.srv.Shutdown(shutdownCtx); err != nil {
++		return fmt.Errorf("graceful shutdown: %w", err)
++	}
++	log.Printf("drain complete, exiting")
++	return nil
+ }
+ 
+ func writeJSON(w http.ResponseWriter, status int, v any) {
+@@ -166,7 +203,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+ // handleReadyz is the readiness probe: only pass when warmed up and not
+ // draining, so Kubernetes stops routing new traffic during shutdown.
+ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+-	if !s.ready.Load() {
++	if s.state.Load() != stateReady {
+ 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+ 		return
+ 	}

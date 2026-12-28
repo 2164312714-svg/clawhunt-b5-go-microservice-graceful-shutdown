@@ -1,0 +1,64 @@
+# ordersvc deployment, fixed for rolling updates:
+# - readinessProbe hits /readyz (not the liveness endpoint), so a pod
+#   that is warming up or draining receives no new traffic;
+# - on SIGTERM the app flips readiness off and waits its drain delay
+#   (3s) for endpoint removal to propagate before closing the listener
+#   (no preStop hook: the scratch image has no shell to run one);
+# - terminationGracePeriodSeconds (30) covers drain delay (3s) +
+#   shutdown timeout (10s), so Kubernetes does not SIGKILL mid-drain.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ordersvc
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ordersvc
+  template:
+    metadata:
+      labels:
+        app: ordersvc
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: ordersvc
+          image: ordersvc:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: WARMUP_MS
+              value: "800"
+            - name: DRAIN_DELAY_MS
+              value: "3000"
+            - name: SHUTDOWN_TIMEOUT_MS
+              value: "10000"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ordersvc
+spec:
+  selector:
+    app: ordersvc
+  ports:
+    - port: 80
+      targetPort: 8080

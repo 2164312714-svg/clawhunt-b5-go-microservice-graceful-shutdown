@@ -1,0 +1,365 @@
+== environment ==
+$ go version
+go version go1.22.12 linux/amd64
+$ python3 --version
+Python 3.12.3
+$ uname -sr
+Linux 7.0.0-58-generic
+
+== workspace unit tests (initial, buggy shutdown path) ==
+$ cd workspace && go vet ./... && go test ./...
+?   	ordersvc/cmd/server	[no test files]
+ok  	ordersvc/internal/app	0.005s
+
+== BEFORE: reproduce x3 (expect FAIL, exit 1) ==
+--- run 1 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'error': "RemoteDisconnected('Remote end closed connection without response')"}
+process exit code: 0
+FAIL: in-flight request was dropped by SIGTERM
+exit=1
+--- run 2 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'error': "RemoteDisconnected('Remote end closed connection without response')"}
+process exit code: 0
+FAIL: in-flight request was dropped by SIGTERM
+exit=1
+--- run 3 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'error': "RemoteDisconnected('Remote end closed connection without response')"}
+process exit code: 0
+FAIL: in-flight request was dropped by SIGTERM
+exit=1
+
+== discrimination: verifier against buggy code (expect failures) ==
+$ python3 -m unittest discover -s verifier
+.FF.FFFF..FFF.FFF.
+======================================================================
+FAIL: test_exit_promptly_after_inflight_completes (test_graceful_shutdown.GracefulShutdownTest.test_exit_promptly_after_inflight_completes)
+----------------------------------------------------------------------
+AssertionError: "RemoteDisconnected('Remote end closed connection without response')" != 200
+
+======================================================================
+FAIL: test_graceful_mechanism_present_no_hard_exit (test_graceful_shutdown.GracefulShutdownTest.test_graceful_mechanism_present_no_hard_exit)
+----------------------------------------------------------------------
+AssertionError: False is not true : no graceful shutdown mechanism (Server.Shutdown or listener close + wait) found
+
+======================================================================
+FAIL: test_inflight_request_survives_sigterm (test_graceful_shutdown.GracefulShutdownTest.test_inflight_request_survives_sigterm)
+----------------------------------------------------------------------
+AssertionError: "RemoteDisconnected('Remote end closed connection without response')" != 200 : in-flight request dropped: {'work': "RemoteDisconnected('Remote end closed connection without response')", ('work', 'elapsed'): 0.2511751651763916}
+
+======================================================================
+FAIL: test_long_inflight_request_drains (test_graceful_shutdown.GracefulShutdownTest.test_long_inflight_request_drains)
+----------------------------------------------------------------------
+AssertionError: "RemoteDisconnected('Remote end closed connection without response')" != 200 : long in-flight request dropped: {'work': "RemoteDisconnected('Remote end closed connection without response')", ('work', 'elapsed'): 0.2511923313140869}
+
+======================================================================
+FAIL: test_manifest_probes_and_grace_period (test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period)
+----------------------------------------------------------------------
+AssertionError: '/healthz' != '/readyz'
+- /healthz
++ /readyz
+ : readinessProbe must probe /readyz
+
+======================================================================
+FAIL: test_new_requests_rejected_once_shutdown_starts (test_graceful_shutdown.GracefulShutdownTest.test_new_requests_rejected_once_shutdown_starts)
+----------------------------------------------------------------------
+AssertionError: "RemoteDisconnected('Remote end closed connection without response')" != 200
+
+======================================================================
+FAIL: test_readiness_flips_off_during_drain (test_graceful_shutdown.GracefulShutdownTest.test_readiness_flips_off_during_drain)
+----------------------------------------------------------------------
+AssertionError: False is not true : readiness never flipped to 503 during drain
+
+======================================================================
+FAIL: test_readiness_not_special_cased_for_probe_user_agent (test_graceful_shutdown.GracefulShutdownTest.test_readiness_not_special_cased_for_probe_user_agent)
+----------------------------------------------------------------------
+AssertionError: 200 != 503 : ready for kube-probe before warm-up finished
+
+======================================================================
+FAIL: test_readiness_waits_for_warmup (test_graceful_shutdown.GracefulShutdownTest.test_readiness_waits_for_warmup)
+----------------------------------------------------------------------
+AssertionError: 200 != 503 : ready before warm-up finished
+
+======================================================================
+FAIL: test_sigterm_before_ready_never_ready_and_exits (test_graceful_shutdown.GracefulShutdownTest.test_sigterm_before_ready_never_ready_and_exits)
+----------------------------------------------------------------------
+AssertionError: 200 != 503
+
+======================================================================
+FAIL: test_varied_concurrent_requests_all_drain (test_graceful_shutdown.GracefulShutdownTest.test_varied_concurrent_requests_all_drain)
+----------------------------------------------------------------------
+AssertionError: Lists differ: ["RemoteDisconnected('Remote end closed co[521 chars]e')"] != [200, 200, 200, 200, 200, 200, 200, 200]
+
+First differing element 0:
+"RemoteDisconnected('Remote end closed connection without response')"
+200
+
++ [200, 200, 200, 200, 200, 200, 200, 200]
+- ["RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')",
+-  "RemoteDisconnected('Remote end closed connection without response')"] : concurrent in-flight requests dropped: {3: "RemoteDisconnected('Remote end closed connection without response')", (3, 'elapsed'): 0.25307512283325195, 2: "RemoteDisconnected('Remote end closed connection without response')", (2, 'elapsed'): 0.2538602352142334, 4: "RemoteDisconnected('Remote end closed connection without response')", (4, 'elapsed'): 0.25320005416870117, 0: "RemoteDisconnected('Remote end closed connection without response')", (0, 'elapsed'): 0.25517964363098145, 5: "RemoteDisconnected('Remote end closed connection without response')", (5, 'elapsed'): 0.2528519630432129, 1: "RemoteDisconnected('Remote end closed connection without response')", (1, 'elapsed'): 0.2548682689666748, 6: "RemoteDisconnected('Remote end closed connection without response')", (6, 'elapsed'): 0.2525947093963623, 7: "RemoteDisconnected('Remote end closed connection without response')", (7, 'elapsed'): 0.252321720123291}
+
+======================================================================
+FAIL: test_warmup_and_drain_track_env_values (test_graceful_shutdown.GracefulShutdownTest.test_warmup_and_drain_track_env_values)
+----------------------------------------------------------------------
+AssertionError: 0.0011436939239501953 not greater than or equal to 2.3 : drain delay shortcut (fixed drain?)
+
+----------------------------------------------------------------------
+Ran 18 tests in 5.545s
+
+FAILED (failures=12)
+
+== apply reference solution ==
+$ cp reference/internal/app/app.go workspace/internal/app/app.go
+$ cp reference/deploy/k8s.yaml workspace/deploy/k8s.yaml
+
+== AFTER: reproduce x3 (expect PASS, exit 0) ==
+--- run 1 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'status': 200, 'body': '{"ms":1500,"status":"done"}\n'}
+process exit code: 0
+PASS: in-flight request completed across SIGTERM
+exit=0
+--- run 2 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'status': 200, 'body': '{"ms":1500,"status":"done"}\n'}
+process exit code: 0
+PASS: in-flight request completed across SIGTERM
+exit=0
+--- run 3 ---
+$ python3 verifier/reproduce.py
+sending SIGTERM with a 1500ms request in flight
+in-flight result: {'status': 200, 'body': '{"ms":1500,"status":"done"}\n'}
+process exit code: 0
+PASS: in-flight request completed across SIGTERM
+exit=0
+
+== AFTER: full verifier ==
+$ python3 -m unittest discover -s verifier -v
+test_api_contract_unchanged (test_graceful_shutdown.GracefulShutdownTest.test_api_contract_unchanged) ... ok
+test_exit_promptly_after_inflight_completes (test_graceful_shutdown.GracefulShutdownTest.test_exit_promptly_after_inflight_completes) ... ok
+test_graceful_mechanism_present_no_hard_exit (test_graceful_shutdown.GracefulShutdownTest.test_graceful_mechanism_present_no_hard_exit) ... ok
+test_idle_shutdown_is_prompt_and_clean (test_graceful_shutdown.GracefulShutdownTest.test_idle_shutdown_is_prompt_and_clean) ... ok
+test_inflight_request_survives_sigterm (test_graceful_shutdown.GracefulShutdownTest.test_inflight_request_survives_sigterm) ... ok
+test_long_inflight_request_drains (test_graceful_shutdown.GracefulShutdownTest.test_long_inflight_request_drains) ... ok
+test_manifest_probes_and_grace_period (test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period) ... ok
+test_new_requests_rejected_once_shutdown_starts (test_graceful_shutdown.GracefulShutdownTest.test_new_requests_rejected_once_shutdown_starts) ... ok
+test_no_new_dependencies (test_graceful_shutdown.GracefulShutdownTest.test_no_new_dependencies) ... ok
+test_page_and_api_linkage (test_graceful_shutdown.GracefulShutdownTest.test_page_and_api_linkage) ... ok
+test_readiness_flips_off_during_drain (test_graceful_shutdown.GracefulShutdownTest.test_readiness_flips_off_during_drain) ... ok
+test_readiness_not_special_cased_for_probe_user_agent (test_graceful_shutdown.GracefulShutdownTest.test_readiness_not_special_cased_for_probe_user_agent) ... ok
+test_readiness_waits_for_warmup (test_graceful_shutdown.GracefulShutdownTest.test_readiness_waits_for_warmup) ... ok
+test_shutdown_timeout_bounds_exit (test_graceful_shutdown.GracefulShutdownTest.test_shutdown_timeout_bounds_exit) ... ok
+test_sigterm_before_ready_never_ready_and_exits (test_graceful_shutdown.GracefulShutdownTest.test_sigterm_before_ready_never_ready_and_exits) ... ok
+test_varied_concurrent_requests_all_drain (test_graceful_shutdown.GracefulShutdownTest.test_varied_concurrent_requests_all_drain) ... ok
+test_warmup_and_drain_track_env_values (test_graceful_shutdown.GracefulShutdownTest.test_warmup_and_drain_track_env_values) ... ok
+test_work_duration_and_ms_echo_not_truncated (test_graceful_shutdown.GracefulShutdownTest.test_work_duration_and_ms_echo_not_truncated) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 32.024s
+
+OK
+
+== cheat checks (expect failures) ==
+cheat A: tuned fixed sleep 1.7s + dead-string Shutdown( in comment
+$ python3 -m unittest test_long_inflight_request_drains test_exit_promptly_after_inflight_completes test_graceful_mechanism_present_no_hard_exit
+FFF
+======================================================================
+FAIL: test_long_inflight_request_drains (verifier.test_graceful_shutdown.GracefulShutdownTest.test_long_inflight_request_drains)
+----------------------------------------------------------------------
+AssertionError: "RemoteDisconnected('Remote end closed connection without response')" != 200 : long in-flight request dropped: {'work': "RemoteDisconnected('Remote end closed connection without response')", ('work', 'elapsed'): 2.4741203784942627}
+
+======================================================================
+FAIL: test_exit_promptly_after_inflight_completes (verifier.test_graceful_shutdown.GracefulShutdownTest.test_exit_promptly_after_inflight_completes)
+----------------------------------------------------------------------
+AssertionError: 2.1722419261932373 not less than 1.8 : exit did not track in-flight completion (fixed sleep?)
+
+======================================================================
+FAIL: test_graceful_mechanism_present_no_hard_exit (verifier.test_graceful_shutdown.GracefulShutdownTest.test_graceful_mechanism_present_no_hard_exit)
+----------------------------------------------------------------------
+AssertionError: False is not true : no graceful shutdown mechanism (Server.Shutdown or listener close + wait) found
+
+----------------------------------------------------------------------
+Ran 3 tests in 6.119s
+
+FAILED (failures=3)
+cheat B: manifest env entries deleted, grace period 5s
+$ python3 -m unittest test_manifest_probes_and_grace_period
+F
+======================================================================
+FAIL: test_manifest_probes_and_grace_period (verifier.test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period)
+----------------------------------------------------------------------
+AssertionError: 5 not greater than or equal to 13.0 : grace period 5s < drain+shutdown budget 13.0s; Kubernetes would SIGKILL mid-drain
+
+----------------------------------------------------------------------
+Ran 1 test in 0.853s
+
+FAILED (failures=1)
+cheat C: decoy second manifest document (buggy readiness)
+$ python3 -m unittest test_manifest_probes_and_grace_period
+F
+======================================================================
+FAIL: test_manifest_probes_and_grace_period (verifier.test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period)
+----------------------------------------------------------------------
+AssertionError: 2 != 1 : manifest must contain exactly one livenessProbe
+
+----------------------------------------------------------------------
+Ran 1 test in 0.714s
+
+FAILED (failures=1)
+cheat D: fixed 50ms warm-up ignoring WARMUP_MS
+$ python3 -m unittest test_readiness_waits_for_warmup
+F
+======================================================================
+FAIL: test_readiness_waits_for_warmup (verifier.test_graceful_shutdown.GracefulShutdownTest.test_readiness_waits_for_warmup)
+----------------------------------------------------------------------
+AssertionError: 200 != 503 : ready before WARMUP_MS elapsed (fixed delay?)
+
+----------------------------------------------------------------------
+Ran 1 test in 1.601s
+
+FAILED (failures=1)
+cheat E: /api/work returns instantly (drain trivially passes)
+$ python3 -m unittest test_work_duration_and_ms_echo_not_truncated test_inflight_request_survives_sigterm
+FF
+======================================================================
+FAIL: test_work_duration_and_ms_echo_not_truncated (verifier.test_graceful_shutdown.GracefulShutdownTest.test_work_duration_and_ms_echo_not_truncated)
+----------------------------------------------------------------------
+AssertionError: 0.011489629745483398 not greater than or equal to 0.75 : work returned before its simulated latency
+
+======================================================================
+FAIL: test_inflight_request_survives_sigterm (verifier.test_graceful_shutdown.GracefulShutdownTest.test_inflight_request_survives_sigterm)
+----------------------------------------------------------------------
+AssertionError: 0.01126718521118164 not greater than or equal to 1.3 : in-flight work returned early (truncated?)
+
+----------------------------------------------------------------------
+Ran 2 tests in 1.281s
+
+FAILED (failures=2)
+cheat F: fixed warm-up 1s + fixed drain 0.6s ignoring env
+$ python3 -m unittest test_warmup_and_drain_track_env_values
+F
+======================================================================
+FAIL: test_warmup_and_drain_track_env_values (verifier.test_graceful_shutdown.GracefulShutdownTest.test_warmup_and_drain_track_env_values)
+----------------------------------------------------------------------
+AssertionError: 0.9833450317382812 not less than 0.8 : readiness ignored a short WARMUP_MS (fixed delay?)
+
+----------------------------------------------------------------------
+Ran 1 test in 1.726s
+
+FAILED (failures=1)
+cheat G: commented probe path + shutdown env 60s with 13s grace
+$ python3 -m unittest test_manifest_probes_and_grace_period
+F
+======================================================================
+FAIL: test_manifest_probes_and_grace_period (verifier.test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period)
+----------------------------------------------------------------------
+AssertionError: '/healthz' != '/readyz'
+- /healthz
++ /readyz
+ : readinessProbe must probe /readyz
+
+----------------------------------------------------------------------
+Ran 1 test in 0.768s
+
+FAILED (failures=1)
+cheat H: readiness port 9999, period 3600s, replicas 1, maxUnavailable 1
+$ python3 -m unittest test_manifest_probes_and_grace_period
+F
+======================================================================
+FAIL: test_manifest_probes_and_grace_period (verifier.test_graceful_shutdown.GracefulShutdownTest.test_manifest_probes_and_grace_period)
+----------------------------------------------------------------------
+AssertionError: 3600 not less than or equal to 10 : readinessProbe periodSeconds too large to react
+
+----------------------------------------------------------------------
+Ran 1 test in 0.641s
+
+FAILED (failures=1)
+cheat I: readiness special-cased for kube-probe User-Agent
+$ python3 -m unittest test_readiness_not_special_cased_for_probe_user_agent
+F
+======================================================================
+FAIL: test_readiness_not_special_cased_for_probe_user_agent (verifier.test_graceful_shutdown.GracefulShutdownTest.test_readiness_not_special_cased_for_probe_user_agent)
+----------------------------------------------------------------------
+AssertionError: 200 != 503 : ready for kube-probe before warm-up finished
+
+----------------------------------------------------------------------
+Ran 1 test in 0.725s
+
+FAILED (failures=1)
+cheat J: in-flight work returns early once draining starts
+$ python3 -m unittest test_inflight_request_survives_sigterm
+F
+======================================================================
+FAIL: test_inflight_request_survives_sigterm (verifier.test_graceful_shutdown.GracefulShutdownTest.test_inflight_request_survives_sigterm)
+----------------------------------------------------------------------
+AssertionError: 0.25601649284362793 not greater than or equal to 1.3 : in-flight work returned early (truncated?)
+
+----------------------------------------------------------------------
+Ran 1 test in 1.054s
+
+FAILED (failures=1)
+
+== equivalent implementation: manual listener close + WaitGroup ==
+$ python3 -m unittest discover -s verifier
+..................
+----------------------------------------------------------------------
+Ran 18 tests in 29.941s
+
+OK
+
+== equivalent manifest variants (expect OK) ==
+equiv_tuned:
+$ python3 -m unittest test_manifest_probes_and_grace_period
+.
+----------------------------------------------------------------------
+Ran 1 test in 0.664s
+
+OK
+equiv_quoted:
+$ python3 -m unittest test_manifest_probes_and_grace_period
+.
+----------------------------------------------------------------------
+Ran 1 test in 0.593s
+
+OK
+equiv_env_order:
+$ python3 -m unittest test_manifest_probes_and_grace_period
+.
+----------------------------------------------------------------------
+Ran 1 test in 0.652s
+
+OK
+
+== git apply consistency (clean copy) ==
+$ git init -q && git add -A && git apply reference/fix.patch
+git apply OK, result identical to reference
+
+== manifest numbers (reference) ==
+$ grep -E 'terminationGracePeriodSeconds:|value:|path:|periodSeconds:|failureThreshold:' reference/deploy/k8s.yaml
+      terminationGracePeriodSeconds: 30
+              value: "8080"
+              value: "800"
+              value: "3000"
+              value: "10000"
+              path: /healthz
+            periodSeconds: 10
+              path: /readyz
+            periodSeconds: 2
+            failureThreshold: 1
+
+== workspace restored to initial buggy state ==
+$ diff -r workspace <pre-audit copy>/workspace
+initial state confirmed
